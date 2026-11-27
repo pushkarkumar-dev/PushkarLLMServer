@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM Load Balancer</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --line: #262d36; --text: #e6edf3;
+    --muted: #8b949e; --green: #3fb950; --red: #f85149; --accent: #58a6ff; --amber: #d29922;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1200px; margin: 0 auto; padding: 24px 16px 48px; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; justify-content: space-between; }
+  h1 { margin: 0; font-size: 22px; }
+  .sub { color: var(--muted); font-size: 14px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+         background: var(--panel); border: 1px solid var(--line); padding: 2px 6px; border-radius: 6px; }
+  .summary { display: flex; gap: 12px; flex-wrap: wrap; margin: 20px 0; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 16px; min-width: 130px; }
+  .stat b { display: block; font-size: 24px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 13px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px;
+          transition: border-color .2s, box-shadow .2s; }
+  .card.busy { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 0 24px #58a6ff33; }
+  .card.offline { opacity: .5; }
+  .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .name { font-weight: 600; font-size: 17px; }
+  .pill { font-size: 12px; padding: 2px 10px; border-radius: 99px; border: 1px solid var(--line); white-space: nowrap; }
+  .pill.on { color: var(--green); border-color: #3fb95066; }
+  .pill.off { color: var(--red); border-color: #f8514966; }
+  .pill.busy { color: var(--accent); border-color: #58a6ff66; }
+  .gpu { color: var(--muted); font-size: 13px; margin: 4px 0 12px; overflow-wrap: anywhere; }
+  .row { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-top: 10px; }
+  .row b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .bar { height: 8px; background: #0b0e13; border: 1px solid var(--line); border-radius: 99px; overflow: hidden; margin-top: 4px; }
+  .bar i { display: block; height: 100%; background: var(--green); transition: width .4s; }
+  .bar.mem i { background: var(--accent); }
+  .counts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; text-align: center; }
+  .counts div { background: #0b0e13; border: 1px solid var(--line); border-radius: 8px; padding: 6px 4px; }
+  .counts b { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
+  .counts span { font-size: 12px; color: var(--muted); }
+  h2 { font-size: 16px; margin: 32px 0 10px; }
+  .tablewrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
+  tr:last-child td { border-bottom: 0; }
+  .empty { color: var(--muted); padding: 32px; text-align: center; background: var(--panel);
+           border: 1px dashed var(--line); border-radius: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>LLM Load Balancer</h1>
+      <div class="sub">OpenAI endpoint: <code id="endpoint"></code></div>
+    </div>
+    <div class="sub">strategy: <b id="strategy">–</b></div>
+  </header>
+
+  <div class="summary">
+    <div class="stat"><b id="s-online">0</b><span>backends online</span></div>
+    <div class="stat"><b id="s-inflight">0</b><span>requests in flight</span></div>
+    <div class="stat"><b id="s-total">0</b><span>total requests</span></div>
+  </div>
+
+  <div id="backends" class="grid"></div>
+
+  <h2>Recent requests</h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Time</th><th>Backend</th><th>Path</th><th>Status</th><th>Duration</th></tr></thead>
+      <tbody id="recent"></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+document.getElementById("endpoint").textContent = location.origin + "/v1";
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const pct = (a, b) => b ? Math.min(100, Math.round(100 * a / b)) : 0;
+
+function card(b) {
+  const state = !b.online ? "offline" : b.inflight > 0 ? "busy" : "";
+  const pill = !b.online ? '<span class="pill off">offline</span>'
+             : b.inflight > 0 ? '<span class="pill busy">processing</span>'
+             : '<span class="pill on">idle</span>';
+  const memUsed = (b.mem_used_mb || 0) / 1024, memTotal = (b.mem_total_mb || 0) / 1024;
+  return `<div class="card ${state}">
+    <div class="top"><div class="name">${esc(b.id)}</div>${pill}</div>
+    <div class="gpu">GPU ${esc(b.gpu_index)} · ${esc(b.gpu_name)}<br>${esc(b.url)} · ${esc(b.model)}</div>
+    <div class="row"><span>GPU utilization</span><b>${b.gpu_util ?? 0}%</b></div>
+    <div class="bar"><i style="width:${b.gpu_util ?? 0}%"></i></div>
+    <div class="row"><span>VRAM</span><b>${memUsed.toFixed(1)} / ${memTotal.toFixed(1)} GB</b></div>
+    <div class="bar mem"><i style="width:${pct(memUsed, memTotal)}%"></i></div>
+    <div class="counts">
+      <div><b>${b.inflight}</b><span>in flight</span></div>
+      <div><b>${b.total}</b><span>served</span></div>
+      <div><b>${b.errors}</b><span>errors</span></div>
+    </div>
+    <div class="row"><span>last heartbeat</span><b>${b.seen_ago}s ago</b></div>
+  </div>`;
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("/api/status");
+    const d = await r.json();
+    document.getElementById("strategy").textContent = d.strategy;
+    const online = d.backends.filter(b => b.online);
+    document.getElementById("s-online").textContent = `${online.length} / ${d.backends.length}`;
+    document.getElementById("s-inflight").textContent = d.backends.reduce((s, b) => s + b.inflight, 0);
+    document.getElementById("s-total").textContent = d.backends.reduce((s, b) => s + b.total, 0);
+    document.getElementById("backends").innerHTML = d.backends.length
+      ? d.backends.map(card).join("")
+      : '<div class="empty">No backends yet. Start a worker and it will appear here.</div>';
+    document.getElementById("recent").innerHTML = d.recent.map(q => `<tr>
+      <td>${new Date(q.time * 1000).toLocaleTimeString()}</td>
+      <td>${esc(q.backend)}</td><td>${esc(q.path)}</td>
+      <td>${q.status ?? "…"}</td>
+      <td>${q.duration == null ? "running…" : q.duration.toFixed(2) + "s"}</td></tr>`).join("");
+  } catch (e) { /* balancer restarting; try again next tick */ }
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
